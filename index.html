@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+  <title>Finger Task (75Hz, 8 cycles by reversals, 10 trials)</title>
+  <style>
+    html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#fff; }
+    #wrap { position:fixed; inset:0; touch-action:none; }
+    #canvas { width:100%; height:100%; display:block; }
+    #hud {
+      position:fixed; left:12px; top:12px;
+      font-family:system-ui, -apple-system, "PingFang SC", Arial;
+      font-size:16px; line-height:1.4; color:#111;
+      background:rgba(255,255,255,0.75);
+      padding:10px 12px; border-radius:10px;
+      border:1px solid rgba(0,0,0,0.08);
+      max-width: 92vw;
+    }
+    #btnRow { margin-top:8px; display:flex; gap:8px; flex-wrap:wrap; }
+    button { font-size:16px; padding:8px 12px; border-radius:10px; border:1px solid #ddd; background:#fafafa; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="canvas"></canvas>
+    <div id="hud">
+      <div id="status">未开始</div>
+      <div id="status2"></div>
+      <div id="btnRow">
+        <button id="startBtn">开始</button>
+        <button id="downloadBtn" style="display:none;">下载CSV</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const CFG = {
+    pid: "",
+    Fs: 75,
+
+    // ✅ 10个trial：前2个固定左右基线
+    nTrials: 10,
+
+    // 起点约束
+    startRadiusPx: 45,   // 第一次按下必须在中心附近
+    startMovePx: 5,      // 从中心移动>=5px 记为“开始(move onset)”；0–5px仍保留
+
+    // ✅ 周期计数：不要求过中心，改为“x方向反转”计数
+    cyclesTarget: 8,
+    // 反转容错：一段摆动至少要有这么大的x位移，才算一次有效反转（防抖）
+    reversalAmpPx: 60,
+    // 两次反转之间至少间隔这么久（ms），防止抖动高频反转
+    minReversalGapMs: 120,
+
+    // 一口气：抬手就重置本trial（你如果想改成抬手继续，也能改）
+    requireContinuousHold: true,
+
+    itiMs: 500,
+  };
+
+  const canvas = document.getElementById("canvas");
+  const ctx = canvas.getContext("2d");
+  function resize() {
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    canvas.width = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    canvas.style.width = window.innerWidth + "px";
+    canvas.style.height = window.innerHeight + "px";
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  const statusEl = document.getElementById("status");
+  const status2El = document.getElementById("status2");
+  const startBtn = document.getElementById("startBtn");
+  const downloadBtn = document.getElementById("downloadBtn");
+  function setStatus(a,b=""){ statusEl.textContent=a; status2El.textContent=b; }
+
+  function cx(){ return window.innerWidth / 2; }
+  function cy(){ return window.innerHeight / 2; }
+  function scrW(){ return window.innerWidth; }
+  function scrH(){ return window.innerHeight; }
+  function dpr(){ return window.devicePixelRatio || 1; }
+  function nowMs(){ return performance.now(); }
+  async function sleep(ms){ return new Promise(r=>setTimeout(r, ms)); }
+
+  function drawFixation(extraText="") {
+    ctx.clearRect(0,0,window.innerWidth, window.innerHeight);
+    const x = cx(), y = cy();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = "#111";
+    ctx.beginPath();
+    ctx.moveTo(x-18, y); ctx.lineTo(x+18, y);
+    ctx.moveTo(x, y-18); ctx.lineTo(x, y+18);
+    ctx.stroke();
+
+    if (extraText) {
+      ctx.fillStyle = "#111";
+      ctx.font = "22px system-ui, -apple-system, PingFang SC, Arial";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      ctx.fillText(extraText, x, y + 34);
+    }
+  }
+
+  function getPoint(e) {
+    if (e.touches && e.touches.length) return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    return { x: e.clientX, y: e.clientY };
+  }
+
+  function isNearCenter(p) {
+    return Math.hypot(p.x - cx(), p.y - cy()) <= CFG.startRadiusPx;
+  }
+
+  // ✅ 前2个trial固定左右基线
+  function cueDirForTrial(trialIdx0) {
+    if (trialIdx0 === 0) return "L";
+    if (trialIdx0 === 1) return "R";
+    return "";
+  }
+
+  // ===== 数据 =====
+  const rawRows = [];
+  const trialRows = [];
+
+  // ===== 状态 =====
+  let pid = CFG.pid;
+  let running = false;
+
+  let trialIndex = 0;
+  let trialActive = false;
+  let cueDir = "";
+
+  let penDown = 0;
+  let lastPos = { x: null, y: null };
+
+  let trialStartT = 0; // 第一次中心附近按下开始采样
+  let moveOnsetT = 0;  // 第一次 dist>=5px（且按下）记为开始
+  let started = false;
+
+  // ===== 周期计数：用“方向反转” =====
+  // prevX/prevT 用于速度估计
+  let prevX = null;
+  let prevT = null;
+  // prevVelSign: -1向左，+1向右，0未知
+  let prevVelSign = 0;
+
+  // 反转统计
+  let reversalCount = 0;  // 半周期数（反转次数）
+  let cyclesDone = 0;
+
+  // 反转容错：上次反转后，记录一个“锚点x”
+  let anchorX = null;     // 上一次确认反转时的x
+  let lastReversalT = 0;
+
+  let sampler = null;
+
+  function resetCycleCounter() {
+    prevX = null;
+    prevT = null;
+    prevVelSign = 0;
+
+    reversalCount = 0;
+    cyclesDone = 0;
+
+    anchorX = null;
+    lastReversalT = 0;
+  }
+
+  let trialDoneResolver = null;
+  function waitTrialDone(){ return new Promise(r => trialDoneResolver = r); }
+
+  function finalizeTrial(reason) {
+    if (!trialActive) return;
+
+    trialActive = false;
+    if (sampler) clearInterval(sampler);
+    sampler = null;
+
+    const tEnd = nowMs();
+    trialRows.push({
+      pid,
+      trial: trialIndex + 1,
+      cueDir,
+      fs_hz: CFG.Fs,
+
+      screenW: scrW(),
+      screenH: scrH(),
+      dpr: dpr(),
+      centerX: cx().toFixed(3),
+      centerY: cy().toFixed(3),
+
+      startRadiusPx: CFG.startRadiusPx,
+      startMovePx: CFG.startMovePx,
+      reversalAmpPx: CFG.reversalAmpPx,
+      minReversalGapMs: CFG.minReversalGapMs,
+
+      moveOnsetReached: started ? 1 : 0,
+      reversalCount: reversalCount,
+      cyclesDone: cyclesDone,
+
+      durMs_fromTrialStart: trialStartT ? (tEnd - trialStartT).toFixed(3) : "",
+      durMs_fromMoveOnset: (started && moveOnsetT) ? (tEnd - moveOnsetT).toFixed(3) : "",
+
+      endReason: reason
+    });
+
+    if (typeof trialDoneResolver === "function") {
+      const r = trialDoneResolver; trialDoneResolver = null; r();
+    }
+  }
+
+  function beginTrial() {
+    trialActive = true;
+    cueDir = cueDirForTrial(trialIndex);
+
+    penDown = 0;
+    lastPos = { x: null, y: null };
+
+    trialStartT = 0;
+    moveOnsetT = 0;
+    started = false;
+
+    resetCycleCounter();
+
+    const text = cueDir ? (cueDir==="L" ? "向左" : "向右") : "";
+    drawFixation(text);
+
+    setStatus(
+      `Trial ${trialIndex+1}/${CFG.nTrials}`,
+      `一口气做满 ${CFG.cyclesTarget} 个周期（用“方向反转”计数）`
+    );
+    setStatus2(`规则：反转幅度≥${CFG.reversalAmpPx}px 且间隔≥${CFG.minReversalGapMs}ms`);
+  }
+
+  function setStatus2(s=""){ status2El.textContent = s; }
+
+  function startSampling() {
+    const dt = 1000 / CFG.Fs;
+
+    sampler = setInterval(() => {
+      if (!trialActive) return;
+      if (!trialStartT) return;
+
+      const tNow = nowMs();
+      const tFromTrialStart = tNow - trialStartT;
+      const tFromMoveOnset = (started && moveOnsetT) ? (tNow - moveOnsetT) : "";
+
+      let x="", y="", dist="";
+      if (lastPos.x !== null) {
+        x = lastPos.x.toFixed(3);
+        y = lastPos.y.toFixed(3);
+
+        const d = Math.hypot(lastPos.x - cx(), lastPos.y - cy());
+        dist = d.toFixed(3);
+
+        // move onset：>=5px 且按下
+        if (!started && penDown===1 && d >= CFG.startMovePx) {
+          started = true;
+          moveOnsetT = tNow;
+          // 初始化反转计数锚点
+          anchorX = lastPos.x;
+          prevX = lastPos.x;
+          prevT = tNow;
+          prevVelSign = 0;
+        }
+
+        // 周期计数只在 started && penDown==1
+        if (started && penDown===1) {
+          // 估计速度符号（用离散差分）
+          if (prevX !== null && prevT !== null) {
+            const dx = lastPos.x - prevX;
+            const dtMs = tNow - prevT;
+            // dtMs可能很小，避免除0；这里只要符号
+            let velSign = 0;
+            if (dx > 0.5) velSign = +1;
+            else if (dx < -0.5) velSign = -1;
+
+            // 首次获得方向
+            if (prevVelSign === 0 && velSign !== 0) {
+              prevVelSign = velSign;
+            } else if (velSign !== 0 && prevVelSign !== 0 && velSign !== prevVelSign) {
+              // 检测到方向反转，但要满足幅度&时间容错
+              const amp = anchorX === null ? 0 : Math.abs(lastPos.x - anchorX);
+              const gap = tNow - lastReversalT;
+
+              if (amp >= CFG.reversalAmpPx && gap >= CFG.minReversalGapMs) {
+                reversalCount += 1;
+                cyclesDone = Math.floor(reversalCount / 2);
+
+                // 更新锚点和时间
+                anchorX = lastPos.x;
+                lastReversalT = tNow;
+                prevVelSign = velSign;
+
+                setStatus(
+                  `Trial ${trialIndex+1}/${CFG.nTrials}`,
+                  `周期：${cyclesDone}/${CFG.cyclesTarget}（反转 ${reversalCount}/${CFG.cyclesTarget*2}）`
+                );
+
+                if (cyclesDone >= CFG.cyclesTarget) {
+                  finalizeTrial("cyclesCompleted");
+                  return;
+                }
+              } else {
+                // 不满足容错：仅更新方向，不计数，避免卡死（可选）
+                prevVelSign = velSign;
+              }
+            }
+
+            prevX = lastPos.x;
+            prevT = tNow;
+          } else {
+            prevX = lastPos.x;
+            prevT = tNow;
+          }
+        }
+      }
+
+      rawRows.push({
+        pid,
+        trial: trialIndex + 1,
+        cueDir,
+        fs_hz: CFG.Fs,
+
+        screenW: scrW(),
+        screenH: scrH(),
+        dpr: dpr(),
+        centerX: cx().toFixed(3),
+        centerY: cy().toFixed(3),
+
+        t_from_trialStart_ms: tFromTrialStart.toFixed(3),
+        t_from_moveOnset_ms: (tFromMoveOnset==="" ? "" : tFromMoveOnset.toFixed(3)),
+
+        started: started ? 1 : 0,
+        penDown: penDown,
+
+        x, y,
+        distFromCenterPx: dist,
+
+        reversalCount: reversalCount,
+        cyclesDone: cyclesDone
+      });
+    }, dt);
+  }
+
+  function onDown(e) {
+    if (!running || !trialActive) return;
+    e.preventDefault();
+
+    const p = getPoint(e);
+    penDown = 1;
+    lastPos = { x: p.x, y: p.y };
+
+    if (!trialStartT) {
+      if (!isNearCenter(p)) {
+        setStatus(`Trial ${trialIndex+1}/${CFG.nTrials}`, `请先把笔尖放到十字附近再按下（半径 ${CFG.startRadiusPx}px）`);
+        penDown = 0;
+        return;
+      }
+      trialStartT = nowMs();
+    }
+  }
+
+  function onMove(e) {
+    if (!running || !trialActive) return;
+    if (penDown!==1) return;
+    e.preventDefault();
+    const p = getPoint(e);
+    lastPos = { x: p.x, y: p.y };
+  }
+
+  function onUp(e) {
+    if (!running || !trialActive) return;
+    e.preventDefault();
+    penDown = 0;
+
+    if (CFG.requireContinuousHold) {
+      // 抬手：不结束trial，但重置周期计数，要求“一口气完成”
+      started = false;
+      moveOnsetT = 0;
+      resetCycleCounter();
+      setStatus(`Trial ${trialIndex+1}/${CFG.nTrials}`, `抬手已重置，请一口气完成 ${CFG.cyclesTarget} 个周期`);
+      setStatus2(`规则：反转幅度≥${CFG.reversalAmpPx}px 且间隔≥${CFG.minReversalGapMs}ms`);
+    }
+  }
+
+  canvas.addEventListener("touchstart", onDown, { passive:false });
+  canvas.addEventListener("touchmove", onMove, { passive:false });
+  canvas.addEventListener("touchend", onUp, { passive:false });
+  canvas.addEventListener("mousedown", onDown);
+  canvas.addEventListener("mousemove", onMove);
+  canvas.addEventListener("mouseup", onUp);
+
+  // ===== CSV =====
+  function toCSV(rows) {
+    if (!rows.length) return "";
+    const cols = Object.keys(rows[0]);
+    const esc = (v) => {
+      const s = (v===null||v===undefined) ? "" : String(v);
+      if (/[,"\n]/.test(s)) return `"${s.replace(/"/g,'""')}"`;
+      return s;
+    };
+    return cols.join(",") + "\n" + rows.map(r => cols.map(c => esc(r[c])).join(",")).join("\n");
+  }
+
+  function downloadText(filename, text) {
+    const blob = new Blob([text], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function downloadAll() {
+    const stamp = new Date().toISOString().replace(/[:.]/g,"-");
+    downloadText(`raw_75hz_${pid}_${stamp}.csv`, toCSV(rawRows));
+    downloadText(`trial_summary_${pid}_${stamp}.csv`, toCSV(trialRows));
+  }
+
+  async function runExperiment() {
+    running = true;
+    startBtn.style.display = "none";
+    downloadBtn.style.display = "none";
+
+    for (trialIndex = 0; trialIndex < CFG.nTrials; trialIndex++) {
+      beginTrial();
+      startSampling();
+      await waitTrialDone();
+      setStatus(`Trial ${trialIndex+1}/${CFG.nTrials} 完成`, `准备下一次...`);
+      setStatus2("");
+      await sleep(CFG.itiMs);
+    }
+
+    running = false;
+    setStatus("✅ 实验结束", "点击“下载CSV”保存数据");
+    setStatus2("");
+    downloadBtn.style.display = "inline-block";
+  }
+
+  startBtn.addEventListener("click", async () => {
+    if (!pid) pid = prompt("请输入被试编号 PID（可英文数字）:", "")?.trim() || "";
+    if (!pid) pid = "P" + Math.floor(Math.random()*1e6);
+    drawFixation("");
+    setStatus("准备中...", "");
+    setStatus2("");
+    await sleep(120);
+    await runExperiment();
+  });
+
+  downloadBtn.addEventListener("click", downloadAll);
+
+  drawFixation("");
+})();
+</script>
+</body>
+</html>
